@@ -94,11 +94,26 @@ def test_extension_scan_survives_import_during_scan(tmp_path, monkeypatch):
 def ext_module(monkeypatch):
     from types import ModuleType
 
-    def load(name, path="/site/x.cpython-311-x86_64-linux-gnu.so"):
+    def load(name, path):
         mod = ModuleType(name)
-        mod.__file__ = path
+        mod.__file__ = str(path)
         monkeypatch.setitem(sys.modules, name, mod)
     return load
+
+
+def test_unrelated_native_modules_do_not_supply_project_coverage(project, ext_module, tmp_path):
+    (project / "pkg" / "native.pyx.in").write_text("cdef int value = 1")
+    (project / "benchmarks" / "bench_stdlib.py").write_text("def time_stdlib():\n    return sum(range(10))\n")
+    ext_module("external._ext", tmp_path.parent / "other" / "external.so")
+    ext_module("dependency._ext", project / ".venv" / "site-packages" / "dependency.so")
+    for benchmark, expected in (("bench_pkg.time_work", {"used.py"}), ("bench_stdlib.time_stdlib", set())):
+        ok, reason, deps = survey_one(str(project / "benchmarks"), BenchmarkId(benchmark), str(project / "pkg"))
+        assert {os.path.basename(p) for p in deps} == expected
+        assert (ok, reason) == ((True, None) if expected else (False, "no_source_root_coverage"))
+
+    ext_module("pkg._ext", project / "pkg" / "pkg_ext.so")
+    ok, reason, deps = survey_one(str(project / "benchmarks"), BenchmarkId("bench_stdlib.time_stdlib"), str(project / "pkg"))
+    assert (ok, reason, deps) == (False, "no_source_root_coverage", {})
 
 
 def _rel(deps, root):
@@ -108,18 +123,20 @@ def _rel(deps, root):
 def test_compiled_sources_outside_the_package_folder(tmp_path, ext_module):
     (tmp_path / "pyproject.toml").write_text("")
     for f in ["lib/pkg/__init__.py", "src/impl.h", "src/impl.cc", "src/core.hpp", "src/kernel.rs",
-              "src/loops.c.src", "src/defs.pxi", "src/cuda/k.cu", "build/gen.c", "benchmarks/helper.c",
+              "src/loops.c.src", "src/defs.pxi.in", "src/compute.pyx.in", "src/template.tp",
+              "src/cuda/k.cu", "build/gen.c", "benchmarks/helper.c",
               "src/notes.txt"]:
         (tmp_path / f).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / f).write_text("int f(void) { return 0; }\n")
     from asv.contrib.lightspeed.survey import _add_extension_deps, scan_build
 
-    ext_module("pkg._ext")
+    ext_module("pkg._ext", tmp_path / "lib/pkg/_ext.so")
     deps = {}
     _add_extension_deps(deps, str(tmp_path / "lib" / "pkg"),
                         scan_build(str(tmp_path / "lib" / "pkg"), str(tmp_path / "benchmarks")))
     assert _rel(deps, tmp_path) == {"src/impl.h", "src/impl.cc", "src/core.hpp", "src/kernel.rs",
-                                    "src/loops.c.src", "src/defs.pxi", "src/cuda/k.cu"}
+                                    "src/loops.c.src", "src/defs.pxi.in", "src/compute.pyx.in", "src/template.tp",
+                                    "src/cuda/k.cu"}
 
 
 def test_python_files_compiled_by_cython(tmp_path, ext_module):
@@ -137,7 +154,7 @@ def test_python_files_compiled_by_cython(tmp_path, ext_module):
     compiled, _ = scan_build(str(pkg))
     assert _rel(compiled, tmp_path) == {"pkg/fast.py", "pkg/staged.py"}
 
-    ext_module("pkg.mypyc_mod")
+    ext_module("pkg.mypyc_mod", pkg / "mypyc_mod.so")
     deps = {}
     _add_extension_deps(deps, str(pkg), scan_build(str(pkg)))
     assert _rel(deps, tmp_path) == {"pkg/fast.py", "pkg/staged.py", "pkg/mypyc_mod.py"}

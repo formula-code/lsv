@@ -6,6 +6,8 @@ from array import array
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Set, Tuple
 
+from .build_inputs import is_build_file, is_compiled_source
+
 
 @dataclass(frozen=True)
 class BenchmarkId:
@@ -19,11 +21,6 @@ class BenchmarkId:
         return f"{self.name}-{self.param_idx}"
 
 log = logging.getLogger("asv.lightspeed")
-
-COMPILED_SUFFIXES = (
-    ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".c.src", ".h.src",
-    ".pyx", ".pxd", ".pxi", ".rs", ".cu", ".cuh", ".f", ".f90",
-)
 
 _ARRAY_TYPE = "i"   # signed 32-bit int, same as testmon
 
@@ -78,6 +75,20 @@ class LightspeedDB:
         self._con = sqlite3.connect(path)
         self._con.row_factory = sqlite3.Row
         self._con.executescript(_SCHEMA)
+        self._con.commit()
+
+    @property
+    def survey_version(self) -> int:
+        return self._con.execute("PRAGMA user_version").fetchone()[0]
+
+    def reset_survey(self):
+        with self._con:
+            self._con.execute("PRAGMA user_version = 0")
+            for table in ("benchmark_dep", "benchmark_meta", "baseline"):
+                self._con.execute(f"DELETE FROM {table}")
+
+    def mark_survey_version(self, version: int):
+        self._con.execute(f"PRAGMA user_version = {int(version)}")
         self._con.commit()
 
     def close(self):
@@ -144,8 +155,11 @@ class LightspeedDB:
                 """,
                 (filename,),
             ).fetchall()
+            if is_build_file(filename):
+                affected.update(str(b) for b in self.get_all_benchmark_ids())
+                continue
             if not deps:
-                if filename.endswith(COMPILED_SUFFIXES):
+                if is_compiled_source(filename):
                     fallback = self._compiled_source_benchmarks() or {
                         str(b) for b in self.get_all_benchmark_ids()
                     }
@@ -178,7 +192,7 @@ class LightspeedDB:
 
     def _compiled_source_benchmarks(self) -> Set[str]:
         rows = self._con.execute("SELECT DISTINCT benchmark_id, filename FROM benchmark_dep").fetchall()
-        return {r[0] for r in rows if r[1].endswith(COMPILED_SUFFIXES)}
+        return {r[0] for r in rows if is_compiled_source(r[1])}
 
     def get_stored_fshas(self) -> Dict[str, str]:
         """filename -> fsha from the dep table; the rows of one file agree at survey time."""

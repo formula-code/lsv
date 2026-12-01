@@ -21,7 +21,7 @@ from ... import util
 from .deps_db import BenchmarkId, LightspeedDB
 from .fingerprint import changed_files_with_fingerprints
 from .project_imports import import_packages, outside_root, probe_imports
-from .survey import run_survey
+from .survey import DEPENDENCY_SURVEY_VERSION, run_survey
 
 _DEPS_DB_FILENAME = ".lightspeed_deps.db"
 
@@ -393,7 +393,8 @@ class LightspeedSession:
         bids = _all_bids(benchmarks)
         db = LightspeedDB(str(self.deps_db_path))
 
-        if not force and all(db.has_baseline(bid) for bid in bids):
+        if (not force and db.survey_version == DEPENDENCY_SURVEY_VERSION
+                and all(db.has_baseline(bid) for bid in bids)):
             impactable = [
                 r[0] for r in db._con.execute(
                     "SELECT DISTINCT benchmark_id FROM benchmark_dep"
@@ -422,6 +423,7 @@ class LightspeedSession:
 
         def _measure():
             t1 = time.perf_counter()
+            db.reset_survey()
             run_survey(str(self.benchmark_dir), source_root, db, bids)
             phases["coverage"] = time.perf_counter() - t1
             t2 = time.perf_counter()
@@ -438,6 +440,7 @@ class LightspeedSession:
             asv_results = _measure()
 
         _store_baseline(asv_results, benchmarks, db)
+        db.mark_survey_version(DEPENDENCY_SURVEY_VERSION)
 
         impactable = [
             r[0] for r in db._con.execute(
@@ -484,6 +487,9 @@ class LightspeedSession:
         benchmarks = self._load_benchmarks()
         total_count = len(benchmarks)
         db = LightspeedDB(str(self.deps_db_path))
+        if db.survey_version != DEPENDENCY_SURVEY_VERSION:
+            db.close()
+            raise ASVError("Dependency survey is outdated. Call initialize_diffcheck() to regenerate it.")
 
         baseline = {
             str(bid): b
@@ -500,10 +506,10 @@ class LightspeedSession:
                     stderr=subprocess.DEVNULL,
                 ).decode().strip()
                 raw = subprocess.check_output(
-                    ["git", "diff", "HEAD", "--name-only"],
+                    ["git", "diff", "HEAD", "--name-only", "--no-renames", "-z"],
                     stderr=subprocess.DEVNULL,
-                ).decode().strip()
-                paths = [os.path.abspath(os.path.join(repo_root, p)) for p in raw.splitlines()] if raw else []
+                )
+                paths = [os.path.abspath(os.path.join(repo_root, os.fsdecode(p))) for p in raw.split(b"\0") if p]
             except subprocess.CalledProcessError as exc:
                 raise ASVError(f"'git diff HEAD' failed: {exc}") from exc
 

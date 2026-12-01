@@ -18,7 +18,8 @@ import coverage
 from asv_runner._aux import update_sys_path
 from asv_runner.discovery import get_benchmark_from_name
 
-from .deps_db import COMPILED_SUFFIXES, BenchmarkId, LightspeedDB
+from .build_inputs import is_compiled_source
+from .deps_db import BenchmarkId, LightspeedDB
 from .fingerprint import coverage_fingerprint, file_method_checksums
 
 
@@ -47,6 +48,7 @@ _SKIP_DIRS = {"build", "dist", "target", "node_modules", "__pycache__", "site-pa
 _PY_LITERAL = re.compile(r"""["']([^"'\s]+\.py)["']""")
 
 BuildScan = Tuple[List[str], Dict[str, List[str]]]
+DEPENDENCY_SURVEY_VERSION = 2
 
 
 def _build_root(source_root: str) -> str:
@@ -98,7 +100,7 @@ def scan_build(source_root: str, benchmark_dir: Optional[str] = None) -> BuildSc
         ]
         for f in files:
             p = os.path.join(d, f)
-            if f.endswith(COMPILED_SUFFIXES):
+            if is_compiled_source(f):
                 compiled.add(p)
             elif f.endswith(".py"):
                 py.setdefault(f[:-3], []).append(p)
@@ -132,11 +134,22 @@ def _add_extension_deps(
 
     Coverage.py cannot trace compiled code, so this is how changes to it select benchmarks.
     """
-    ext_modules = [
-        getattr(mod, "__name__", "") for mod in list(sys.modules.values())
-        if mod is not None and (getattr(mod, "__file__", None) or "").endswith((".so", ".pyd"))
-    ]
-    ext_modules = [m for m in ext_modules if m]
+    root = Path(_build_root(source_root)).resolve()
+    ext_modules = []
+    for mod in list(sys.modules.values()):
+        if mod is None:
+            continue
+        file = getattr(mod, "__file__", None)
+        if not isinstance(file, str) or not file.endswith((".so", ".pyd")):
+            continue
+        try:
+            relative = Path(file).resolve().relative_to(root)
+        except (OSError, ValueError):
+            continue
+        if any(part in {"site-packages", "dist-packages"} for part in relative.parts):
+            continue
+        if name := getattr(mod, "__name__", ""):
+            ext_modules.append(name)
     if not ext_modules:
         return
     compiled, py = scan if scan is not None else scan_build(source_root)
@@ -329,15 +342,15 @@ def survey_one(
                 continue
             file_deps[fname] = (fp, sha)
 
-    # Mixed Python/C projects need both the coverage deps and the C extension deps.
-    _add_extension_deps(file_deps, source_root, scan)
-
     if uncomputable is not None:
         return False, f"uncomputable fingerprint: {uncomputable}", {}
 
     if not file_deps:
         return False, "no_source_root_coverage", {}
 
+    # Extension imports are not proof the benchmark exercised project code.
+    # Keep untraced benchmarks always affected, including extension-only benchmarks.
+    _add_extension_deps(file_deps, source_root, scan)
     return True, None, file_deps
 
 

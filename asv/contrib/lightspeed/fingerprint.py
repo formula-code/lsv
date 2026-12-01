@@ -1,8 +1,10 @@
 """File fingerprints from testmon's process_code.py."""
 
+import os
 import warnings
 from typing import Dict, List, Optional, Set, Tuple
 
+from .build_inputs import requires_rebuild
 from .process_code import (
     Module,
     create_fingerprint,
@@ -47,6 +49,9 @@ def changed_files_with_fingerprints(
     for p in paths:
         current_sha = fsha(p)
         if current_sha is None:
+            if not os.path.lexists(p) and (p in stored_fshas or requires_rebuild(p)):
+                result[p] = ([], "")
+                continue
             warnings.warn(f"lightspeed: could not read {p}, skipping fingerprint")
             continue
         if stored_fshas.get(p) == current_sha:
